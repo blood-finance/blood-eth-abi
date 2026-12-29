@@ -1,0 +1,55 @@
+namespace blood_eth_abi
+
+priv fn bench_hex(hex: str) -> Vec<u8> {
+    let res: Result<Vec<u8>, std.Malformed> = try std.enc.hex_decode_vec(hex)
+    assert res is .Ok(_)
+    if res is .Ok(v) { v } else { Vec.new<u8>() }
+}
+
+/// Benchmarks decoding an ERC-20 `transfer(address,uint256)` 68-byte calldata payload
+/// (Keccak-256 function selector verification + strict address/uint256 ABI decoding).
+pub fn bench_decode_erc20_transfer(mut b: std.perf.Bencher) -> u64 {
+    let calldata: Vec<u8> = bench_hex(
+        "a9059cbb000000000000000000000000d8da6bf26964af9d7eed9e03e53415d37aa960450000000000000000000000000000000000000000000000000de0b6b3a7640000",
+    )
+    let types: Vec<AbiType> = [AbiType.Address, AbiType.Uint256]
+    let total: u64 = 0
+    while b.step() {
+        let res: Result<Vec<AbiValue>, Error> = try decode_call("transfer(address,uint256)", types, calldata)
+        assert res is .Ok(_)
+        if res is .Ok(vals) {
+            total += vals.len()
+        }
+    }
+    total.black_box()
+}
+
+/// Benchmarks full EIP-1559 unsigned transaction canonical RLP encode + decode roundtrip (111 bytes).
+pub fn bench_rlp_roundtrip_tx(mut b: std.perf.Bencher) -> u64 {
+    let to_usdc: Vec<u8> = bench_hex("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48")
+    let calldata: Vec<u8> = bench_hex(
+        "a9059cbb000000000000000000000000d8da6bf26964af9d7eed9e03e53415d37aa960450000000000000000000000000000000000000000000000000de0b6b3a7640000",
+    )
+    let tx: RlpItem = RlpItem.List([
+        RlpItem.Bytes(encode_u64_minimal(1)),
+        RlpItem.Bytes(encode_u64_minimal(9)),
+        RlpItem.Bytes(encode_u64_minimal(2_000_000_000)),
+        RlpItem.Bytes(encode_u64_minimal(30_000_000_000)),
+        RlpItem.Bytes(encode_u64_minimal(65_000)),
+        RlpItem.Bytes(move to_usdc),
+        RlpItem.Bytes(encode_u64_minimal(0)),
+        RlpItem.Bytes(move calldata),
+        RlpItem.List(Vec.new<RlpItem>()),
+    ])
+    let total_bytes: u64 = 0
+    while b.step() {
+        let enc: Result<Vec<u8>, Error> = try encode_rlp(tx)
+        assert enc is .Ok(_)
+        if enc is .Ok(raw) {
+            let dec: Result<RlpItem, Error> = try decode_rlp(raw)
+            assert dec is .Ok(_)
+            total_bytes += raw.len()
+        }
+    }
+    total_bytes.black_box()
+}

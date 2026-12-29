@@ -1,0 +1,5 @@
+Package {
+    name: "blood_eth_abi"
+    version: "0.1.0"
+    caps: []
+}

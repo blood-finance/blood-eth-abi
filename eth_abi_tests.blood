@@ -1,0 +1,822 @@
+namespace blood_eth_abi
+
+priv fn hex_bytes(hex: str) -> Vec<u8> {
+    let res: Result<Vec<u8>, std.Malformed> = try std.enc.hex_decode_vec(hex)
+    assert res is .Ok(_)
+    if res is .Ok(bs) { bs } else { Vec.new<u8>() }
+}
+
+priv fn bytes_from_str(s: str) -> Vec<u8> {
+    let sb: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity<u8>(sb.len())
+    out.push_bytes(sb)
+    out
+}
+
+priv fn rlp_str(s: str) -> RlpItem {
+    RlpItem.Bytes(bytes_from_str(s))
+}
+
+priv fn rlp_u64(v: u64) -> RlpItem {
+    RlpItem.Bytes(encode_u64_minimal(v))
+}
+
+priv fn addr_from_hex(hex: str) -> [u8; 20] {
+    let raw: Vec<u8> = hex_bytes(hex)
+    let out: [u8; 20] = [0u8; 20]
+    for i in 0..20 {
+        out[i] = raw[i]
+    }
+    out
+}
+
+priv fn word32_from_hex(hex: str) -> [u8; 32] {
+    let raw: Vec<u8> = hex_bytes(hex)
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        out[i] = raw[i]
+    }
+    out
+}
+
+// =============================================================================
+// 1. RLP Minimal u64 & Ethereum Yellow Paper / EIP-1559 Reference Vectors
+// =============================================================================
+
+test "rlp minimal u64 encode/decode boundaries and non-canonical rejections" {
+    assert encode_u64_minimal(0).is_empty()
+    assert encode_u64_minimal(1) == hex_bytes("01")
+    assert encode_u64_minimal(0x7F) == hex_bytes("7f")
+    assert encode_u64_minimal(0x80) == hex_bytes("80")
+    assert encode_u64_minimal(0xFF) == hex_bytes("ff")
+    assert encode_u64_minimal(0x0100) == hex_bytes("0100")
+    assert encode_u64_minimal(1024) == hex_bytes("0400")
+    assert encode_u64_minimal(std.u64.MAX) == hex_bytes("ffffffffffffffff")
+
+    assert decode_u64_minimal(b"")? == 0
+    assert decode_u64_minimal(b"\x01")? == 1
+    assert decode_u64_minimal(b"\x7f")? == 0x7F
+    assert decode_u64_minimal(b"\x80")? == 0x80
+    assert decode_u64_minimal(b"\x04\x00")? == 1024
+    assert decode_u64_minimal(hex_bytes("0102030405060708"))? == 0x0102030405060708u64
+    assert decode_u64_minimal(hex_bytes("ffffffffffffffff"))? == std.u64.MAX
+
+    // Non-canonical leading zeros & overflow (> 8 bytes)
+    assert (try decode_u64_minimal(b"\x00")) == .Err(Error.NonCanonicalInt)
+    assert (try decode_u64_minimal(b"\x00\x01")) == .Err(Error.NonCanonicalInt)
+    assert (try decode_u64_minimal(hex_bytes("010000000000000000"))) == .Err(Error.IntegerOverflow)
+}
+
+test "rlp ethereum yellow paper vectors and length boundaries" {
+    // "dog" -> 0x83 'd' 'o' 'g'
+    let dog: RlpItem = rlp_str("dog")
+    assert encode_rlp(dog)? == hex_bytes("83646f67")
+    assert decode_rlp(hex_bytes("83646f67"))? == dog
+
+    // ["cat", "dog"] -> 0xc8 0x83 'c' 'a' 't' 0x83 'd' 'o' 'g'
+    let cat_dog: RlpItem = RlpItem.List([rlp_str("cat"), rlp_str("dog")])
+    assert encode_rlp(cat_dog)? == hex_bytes("c88363617483646f67")
+    assert decode_rlp(hex_bytes("c88363617483646f67"))? == cat_dog
+
+    // Empty string and empty list
+    let empty_s: RlpItem = RlpItem.Bytes(Vec.new<u8>())
+    assert encode_rlp(empty_s)? == hex_bytes("80")
+    assert decode_rlp(hex_bytes("80"))? == empty_s
+
+    let empty_l: RlpItem = RlpItem.List(Vec.new<RlpItem>())
+    assert encode_rlp(empty_l)? == hex_bytes("c0")
+    assert decode_rlp(hex_bytes("c0"))? == empty_l
+
+    // Integers 0, 15, 1024 and single-byte boundary 0x00, 0x7f, 0x80, 0xff
+    assert encode_rlp(rlp_u64(0))? == hex_bytes("80")
+    assert encode_rlp(rlp_u64(15))? == hex_bytes("0f")
+    assert encode_rlp(rlp_u64(1024))? == hex_bytes("820400")
+    assert decode_rlp(hex_bytes("00"))? == RlpItem.Bytes(hex_bytes("00"))
+    assert encode_rlp(RlpItem.Bytes(hex_bytes("00")))? == hex_bytes("00")
+    assert encode_rlp(RlpItem.Bytes(hex_bytes("7f")))? == hex_bytes("7f")
+    assert decode_rlp(hex_bytes("7f"))? == RlpItem.Bytes(hex_bytes("7f"))
+    assert encode_rlp(RlpItem.Bytes(hex_bytes("80")))? == hex_bytes("8180")
+    assert decode_rlp(hex_bytes("8180"))? == RlpItem.Bytes(hex_bytes("80"))
+    assert encode_rlp(RlpItem.Bytes(hex_bytes("ff")))? == hex_bytes("81ff")
+    assert decode_rlp(hex_bytes("81ff"))? == RlpItem.Bytes(hex_bytes("ff"))
+
+    // Set theoretical representation of 3: [ [], [[]], [ [], [[]] ] ]
+    let set3: RlpItem = RlpItem.List([
+        RlpItem.List(Vec.new<RlpItem>()),
+        RlpItem.List([RlpItem.List(Vec.new<RlpItem>())]),
+        RlpItem.List([
+            RlpItem.List(Vec.new<RlpItem>()),
+            RlpItem.List([RlpItem.List(Vec.new<RlpItem>())]),
+        ]),
+    ])
+    assert encode_rlp(set3)? == hex_bytes("c7c0c1c0c3c0c1c0")
+    assert decode_rlp(hex_bytes("c7c0c1c0c3c0c1c0"))? == set3
+
+    // Exact 55-byte (short string 0xb7) vs 56-byte (long string 0xb8 0x38) boundary
+    let s55_bytes: Vec<u8> = Vec.with_capacity<u8>(55)
+    for _ in 0..55 { s55_bytes.push(0x61u8) }
+    let enc55: Vec<u8> = encode_rlp(RlpItem.Bytes(s55_bytes.clone()))?
+    assert enc55.len() == 56 && enc55[0] == 0xb7u8
+    assert decode_rlp(enc55)? == RlpItem.Bytes(move s55_bytes)
+
+    let lorem: RlpItem = rlp_str("Lorem ipsum dolor sit amet, consectetur adipisicing elit")
+    let lorem_hex: str = "b8384c6f72656d20697073756d20646f6c6f722073697420616d65742c20636f6e7365637465747572206164697069736963696e6720656c6974"
+    assert encode_rlp(lorem)? == hex_bytes(lorem_hex)
+    assert decode_rlp(hex_bytes(lorem_hex))? == lorem
+
+    // Exact 55-byte short list (0xf7) vs 56-byte long list (0xf8 0x38) & 2-byte length (0xb9/0xf9)
+    let l55: Vec<RlpItem> = Vec.with_capacity<RlpItem>(55)
+    for _ in 0..55 { l55.push(RlpItem.Bytes(hex_bytes("01"))) }
+    let enc_l55: Vec<u8> = encode_rlp(RlpItem.List(l55.clone()))?
+    assert enc_l55.len() == 56 && enc_l55[0] == 0xf7u8
+    assert decode_rlp(enc_l55)? == RlpItem.List(move l55)
+
+    let l56: Vec<RlpItem> = Vec.with_capacity<RlpItem>(56)
+    for _ in 0..56 { l56.push(RlpItem.Bytes(hex_bytes("01"))) }
+    let enc_l56: Vec<u8> = encode_rlp(RlpItem.List(l56.clone()))?
+    assert enc_l56.len() == 58 && enc_l56[0] == 0xf8u8 && enc_l56[1] == 56u8
+    assert decode_rlp(enc_l56)? == RlpItem.List(move l56)
+
+    let s260: Vec<u8> = Vec.with_capacity<u8>(260)
+    for i in 0..260 { s260.push((i % 256).to_u8()) }
+    let enc_s260: Vec<u8> = encode_rlp(RlpItem.Bytes(s260.clone()))?
+    assert enc_s260.len() == 263 && enc_s260[0] == 0xb9u8 && enc_s260[1] == 0x01u8 && enc_s260[2] == 0x04u8
+    assert decode_rlp(enc_s260)? == RlpItem.Bytes(move s260)
+}
+
+test "rlp eip-1559 unsigned transaction reference vector matches python oracle" {
+    let to_addr: [u8; 20] = addr_from_hex("d8da6bf26964af9d7eed9e03e53415d37aa96045")
+    let amount: [u8; 32] = uint256_from_u64(1_000_000_000_000_000_000u64)
+    let calldata: Vec<u8> = encode_call(
+        "transfer(address,uint256)",
+        [AbiType.Address, AbiType.Uint256],
+        [AbiValue.Address(to_addr), AbiValue.Uint256(amount)],
+    )?
+
+    let tx_item: RlpItem = RlpItem.List([
+        rlp_u64(1),
+        rlp_u64(9),
+        rlp_u64(2_000_000_000),
+        rlp_u64(30_000_000_000),
+        rlp_u64(65_000),
+        RlpItem.Bytes(hex_bytes("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48")),
+        rlp_u64(0),
+        RlpItem.Bytes(move calldata),
+        RlpItem.List(Vec.new<RlpItem>()),
+    ])
+
+    let want_hex: str = "f86d010984773594008506fc23ac0082fde894a0b86991c6218b36c1d19d4a2e9eb0ce3606eb4880b844a9059cbb000000000000000000000000d8da6bf26964af9d7eed9e03e53415d37aa960450000000000000000000000000000000000000000000000000de0b6b3a7640000c0"
+    let encoded: Vec<u8> = encode_rlp(tx_item)?
+    assert encoded.len() == 111
+    assert encoded == hex_bytes(want_hex)
+    assert decode_rlp(encoded)? == tx_item
+
+    // Verify typed EIP-1559 signing hash keccak256(0x02 || rlp)
+    let typed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(112)
+    typed.push_byte(0x02u8)
+    typed.push_bytes(encoded)
+    let sighash: [u8; 32] = std.crypto.keccak256(typed)
+    assert sighash == word32_from_hex("f138e44bda06ecbc2893f1d36b37618b79ca30d082b3d9cf12e5df4bfed8985e")
+}
+
+// =============================================================================
+// 2. RLP Strict Canonical Rejections & Resource Limits
+// =============================================================================
+
+test "rlp rejects non-canonical prefixes, trailing bytes, and truncated payloads" {
+    assert (try decode_rlp(b"")) == .Err(Error.EmptyInput)
+
+    // Trailing bytes
+    assert (try decode_rlp(hex_bytes("0102"))) == .Err(Error.TrailingBytes)
+    assert (try decode_rlp(hex_bytes("c000"))) == .Err(Error.TrailingBytes)
+
+    // Non-minimal single byte: 0x81 < 0x80
+    assert (try decode_rlp(hex_bytes("8100"))) == .Err(Error.NonCanonicalSingleByte)
+    assert (try decode_rlp(hex_bytes("817f"))) == .Err(Error.NonCanonicalSingleByte)
+
+    // Leading zeros in long length prefixes (string & list)
+    assert (try decode_rlp(hex_bytes("b800"))) == .Err(Error.NonCanonicalLength)
+    let bad_lead_str: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_lead_str.push_bytes(hex_bytes("b90038"))
+    for _ in 0..56 { bad_lead_str.push_byte(0x41u8) }
+    assert (try decode_rlp(bad_lead_str)) == .Err(Error.NonCanonicalLength)
+
+    assert (try decode_rlp(hex_bytes("f800"))) == .Err(Error.NonCanonicalLength)
+    let bad_lead_list: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_lead_list.push_bytes(hex_bytes("f90038"))
+    for _ in 0..56 { bad_lead_list.push_byte(0x01u8) }
+    assert (try decode_rlp(bad_lead_list)) == .Err(Error.NonCanonicalLength)
+
+    // Non-minimal long string/list length (< 56)
+    let bad_short_str: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_short_str.push_bytes(hex_bytes("b837"))
+    for _ in 0..55 { bad_short_str.push_byte(0x41u8) }
+    assert (try decode_rlp(bad_short_str)) == .Err(Error.NonCanonicalLength)
+
+    let bad_short_list: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_short_list.push_bytes(hex_bytes("f837"))
+    for _ in 0..55 { bad_short_list.push_byte(0x01u8) }
+    assert (try decode_rlp(bad_short_list)) == .Err(Error.NonCanonicalLength)
+
+    // Truncated headers, strings, and lists (including huge u64.MAX length anti-overflow)
+    assert (try decode_rlp(hex_bytes("81"))) == .Err(Error.UnexpectedEof)
+    assert (try decode_rlp(hex_bytes("850102"))) == .Err(Error.UnexpectedEof)
+    assert (try decode_rlp(hex_bytes("b8"))) == .Err(Error.UnexpectedEof)
+    assert (try decode_rlp(hex_bytes("b901"))) == .Err(Error.UnexpectedEof)
+    assert (try decode_rlp(hex_bytes("b83800"))) == .Err(Error.UnexpectedEof)
+    assert (try decode_rlp(hex_bytes("c201"))) == .Err(Error.UnexpectedEof)
+    assert (try decode_rlp(hex_bytes("c28201"))) == .Err(Error.UnexpectedEof)
+    assert (try decode_rlp(hex_bytes("f8"))) == .Err(Error.UnexpectedEof)
+    assert (try decode_rlp(hex_bytes("f83801"))) == .Err(Error.UnexpectedEof)
+    assert (try decode_rlp(hex_bytes("bfffffffffffffffff"))) == .Err(Error.UnexpectedEof)
+    assert (try decode_rlp(hex_bytes("ffffffffffffffffff"))) == .Err(Error.UnexpectedEof)
+}
+
+test "rlp enforces exact max depth (32), max items (16384), and max bytes (1 MiB)" {
+    // Depth 32 succeeds (32 nested lists wrapping a byte string)
+    let ok_tree: RlpItem = RlpItem.Bytes(hex_bytes("01"))
+    for _ in 0..MAX_RLP_DEPTH {
+        ok_tree = RlpItem.List([move ok_tree])
+    }
+    let ok_enc: Vec<u8> = encode_rlp(ok_tree)?
+    assert decode_rlp(ok_enc)? == ok_tree
+
+    // Depth 33 fails on both encode and decode
+    let deep_tree: RlpItem = RlpItem.List([move ok_tree])
+    assert (try encode_rlp(deep_tree)) == .Err(Error.MaxDepthExceeded)
+    let deep_raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..33 {
+        let rem: u8 = (33 - i).to_u8()
+        deep_raw.push_byte(0xc0u8 + rem)
+    }
+    deep_raw.push_byte(0x01u8)
+    assert (try decode_rlp(deep_raw)) == .Err(Error.MaxDepthExceeded)
+
+    // Items limit: 1 outer list + 16383 single-byte items = 16384 succeeds; 16384 children = 16385 fails
+    let ok_elems: Vec<RlpItem> = Vec.with_capacity<RlpItem>(16_383)
+    for _ in 0..16_383 { ok_elems.push(RlpItem.Bytes(hex_bytes("01"))) }
+    let ok_items_enc: Vec<u8> = encode_rlp(RlpItem.List(move ok_elems))?
+    let dec_items: RlpItem = decode_rlp(ok_items_enc)?
+    assert dec_items is .List(_)
+
+    let too_many_elems: Vec<RlpItem> = Vec.with_capacity<RlpItem>(16_384)
+    for _ in 0..16_384 { too_many_elems.push(RlpItem.Bytes(hex_bytes("01"))) }
+    assert (try encode_rlp(RlpItem.List(move too_many_elems))) == .Err(Error.MaxItemsExceeded)
+
+    let raw_too_many: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16_387)
+    raw_too_many.push_byte(0xf9u8)
+    raw_too_many.push_byte(0x40u8)
+    raw_too_many.push_byte(0x00u8)
+    for _ in 0..16_384 { raw_too_many.push_byte(0x01u8) }
+    assert (try decode_rlp(raw_too_many)) == .Err(Error.MaxItemsExceeded)
+
+    // Byte size limit: exact MAX_RLP_BYTES succeeds (4-byte header + 1_048_572 payload), +1 fails
+    let max_payload: Vec<u8> = Vec.with_capacity<u8>(1_048_572)
+    for _ in 0..1_048_572 { max_payload.push(0x42u8) }
+    let enc_max: Vec<u8> = encode_rlp(RlpItem.Bytes(move max_payload))?
+    assert enc_max.len() == MAX_RLP_BYTES
+    assert (try decode_rlp(enc_max)).is_ok()
+
+    // Over-limit single-byte / short-framed / long-framed encode and over-limit decode
+    let over_payload: Vec<u8> = Vec.with_capacity<u8>(1_048_573)
+    for _ in 0..1_048_573 { over_payload.push(0x42u8) }
+    assert (try encode_rlp(RlpItem.Bytes(move over_payload))) == .Err(Error.InputTooLarge)
+
+    // List whose children fit inside MAX_RLP_BYTES individually, but combined exceed MAX_RLP_BYTES
+    let half_a: Vec<u8> = Vec.with_capacity<u8>(600_000)
+    for _ in 0..600_000 { half_a.push(0x11u8) }
+    let half_b: Vec<u8> = Vec.with_capacity<u8>(600_000)
+    for _ in 0..600_000 { half_b.push(0x22u8) }
+    assert (try encode_rlp(RlpItem.List([RlpItem.Bytes(move half_a), RlpItem.Bytes(move half_b)]))) == .Err(Error.InputTooLarge)
+
+    // Short item pushing out.len() past MAX_RLP_BYTES
+    let near_max: Vec<u8> = Vec.with_capacity<u8>(1_048_572)
+    for _ in 0..1_048_572 { near_max.push(0x33u8) }
+    assert (try encode_rlp(RlpItem.List([RlpItem.Bytes(move near_max), RlpItem.Bytes(hex_bytes("01"))]))) == .Err(Error.InputTooLarge)
+
+    let near_max2: Vec<u8> = Vec.with_capacity<u8>(1_048_571)
+    for _ in 0..1_048_571 { near_max2.push(0x33u8) }
+    assert (try encode_rlp(RlpItem.List([RlpItem.Bytes(move near_max2), RlpItem.Bytes(hex_bytes("80"))]))) == .Err(Error.InputTooLarge)
+
+    let over_raw: Vec<u8> = Vec.with_capacity<u8>(1_048_577)
+    for _ in 0..1_048_577 { over_raw.push(0x01u8) }
+    assert (try decode_rlp(over_raw)) == .Err(Error.InputTooLarge)
+}
+
+// =============================================================================
+// 3. Solidity ABI v2 Selectors, ERC-20 Reference Vector, and Complex Roundtrips
+// =============================================================================
+
+test "abi function_selector and erc-20 transfer(address,uint256) exact vector" {
+    assert function_selector("transfer(address,uint256)") == [0xa9u8, 0x05u8, 0x9cu8, 0xbbu8]
+    assert function_selector("approve(address,uint256)") == [0x09u8, 0x5eu8, 0xa7u8, 0xb3u8]
+    assert function_selector("transferFrom(address,address,uint256)") == [0x23u8, 0xb8u8, 0x72u8, 0xddu8]
+    assert function_selector("balanceOf(address)") == [0x70u8, 0xa0u8, 0x82u8, 0x31u8]
+
+    let to_addr: [u8; 20] = addr_from_hex("d8da6bf26964af9d7eed9e03e53415d37aa96045")
+    let amount: [u8; 32] = uint256_from_u64(1_000_000_000_000_000_000u64)
+    let types: Vec<AbiType> = [AbiType.Address, AbiType.Uint256]
+    let vals: Vec<AbiValue> = [AbiValue.Address(to_addr), AbiValue.Uint256(amount)]
+
+    let calldata: Vec<u8> = encode_call("transfer(address,uint256)", types, vals)?
+    let want_hex: str = "a9059cbb000000000000000000000000d8da6bf26964af9d7eed9e03e53415d37aa960450000000000000000000000000000000000000000000000000de0b6b3a7640000"
+    assert calldata.len() == 68
+    assert calldata == hex_bytes(want_hex)
+
+    let decoded: Vec<AbiValue> = decode_call("transfer(address,uint256)", types, calldata)?
+    assert decoded == vals
+
+    // 0-argument 4-byte calldata boundary (data.len() == 4 succeeds; 3 fails UnexpectedEof)
+    let zero_arg_call: Vec<u8> = encode_call("totalSupply()", Vec.new<AbiType>(), Vec.new<AbiValue>())?
+    assert zero_arg_call.len() == 4
+    assert decode_call("totalSupply()", Vec.new<AbiType>(), zero_arg_call)?.is_empty()
+
+    // decode_call selector & length rejections
+    assert (try decode_call("transfer(address,uint256)", types, b"\xa9\x05\x9c")) == .Err(Error.UnexpectedEof)
+    assert (try decode_call("approve(address,uint256)", types, calldata)) == .Err(Error.SelectorMismatch)
+    let bad_last_sel: Vec<u8> = calldata.clone()
+    bad_last_sel[3] = 0xbau8
+    assert (try decode_call("transfer(address,uint256)", types, bad_last_sel)) == .Err(Error.SelectorMismatch)
+}
+
+test "abi v2 roundtrips across static primitives, bytes, strings, nested tuples, and arrays" {
+    // 1. All static primitives + static tuple + empty tuple
+    let addr: [u8; 20] = addr_from_hex("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48")
+    let b32: [u8; 32] = word32_from_hex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    let u256: [u8; 32] = word32_from_hex("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")
+    let static_types: Vec<AbiType> = [
+        AbiType.Uint256,
+        AbiType.Uint64,
+        AbiType.Bool,
+        AbiType.Bool,
+        AbiType.Address,
+        AbiType.Bytes32,
+        AbiType.Tuple([AbiType.Uint64, AbiType.Bool]),
+        AbiType.Tuple(Vec.new<AbiType>()),
+    ]
+    let static_vals: Vec<AbiValue> = [
+        AbiValue.Uint256(u256),
+        AbiValue.Uint64(std.u64.MAX),
+        AbiValue.Bool(true),
+        AbiValue.Bool(false),
+        AbiValue.Address(addr),
+        AbiValue.Bytes32(b32),
+        AbiValue.Tuple([AbiValue.Uint64(42), AbiValue.Bool(true)]),
+        AbiValue.Tuple(Vec.new<AbiValue>()),
+    ]
+    let enc_static: Vec<u8> = encode_params(static_types, static_vals)?
+    // 6 single words + 2-word static tuple + 0-word empty tuple = 8 * 32 = 256 bytes
+    assert enc_static.len() == 256
+    assert decode_params(static_types, enc_static)? == static_vals
+
+    // Empty params -> 0 bytes
+    assert encode_params(Vec.new<AbiType>(), Vec.new<AbiValue>())?.is_empty()
+    assert decode_params(Vec.new<AbiType>(), b"")?.is_empty()
+
+    // 2. Dynamic bytes/string word-padding boundaries: 0, 1, 31, 32, 33 bytes
+    let b32_exact: Vec<u8> = Vec.with_capacity<u8>(32)
+    for i in 0..32 { b32_exact.push(i.to_u8()) }
+    let b33_over: Vec<u8> = Vec.with_capacity<u8>(33)
+    for i in 0..33 { b33_over.push((i + 1).to_u8()) }
+
+    let dyn_types: Vec<AbiType> = [
+        AbiType.Bytes,
+        AbiType.Bytes,
+        AbiType.Bytes,
+        AbiType.String,
+        AbiType.String,
+    ]
+    let dyn_vals: Vec<AbiValue> = [
+        AbiValue.Bytes(Vec.new<u8>()),
+        AbiValue.Bytes(move b32_exact),
+        AbiValue.Bytes(move b33_over),
+        AbiValue.String(""),
+        AbiValue.String("hello 🌍 BloodFinance"),
+    ]
+    let enc_dyn: Vec<u8> = encode_params(dyn_types, dyn_vals)?
+    assert enc_dyn.len() % 32 == 0
+    assert decode_params(dyn_types, enc_dyn)? == dyn_vals
+
+    // 3. Complex nested dynamic Tuple, Array of static Tuples, Array of Strings, Array of Arrays
+    let complex_types: Vec<AbiType> = [
+        AbiType.Uint64,
+        AbiType.Tuple([AbiType.Address, AbiType.String, AbiType.Bytes]),
+        AbiType.Array(AbiType.Tuple([AbiType.Address, AbiType.Uint64])),
+        AbiType.Array(AbiType.String),
+        AbiType.Array(AbiType.Array(AbiType.Uint64)),
+        AbiType.Array(AbiType.Uint64),
+    ]
+    let complex_vals: Vec<AbiValue> = [
+        AbiValue.Uint64(999),
+        AbiValue.Tuple([
+            AbiValue.Address(addr),
+            AbiValue.String("order-42"),
+            AbiValue.Bytes(hex_bytes("deadbeef")),
+        ]),
+        AbiValue.Array([
+            AbiValue.Tuple([AbiValue.Address(addr), AbiValue.Uint64(10)]),
+            AbiValue.Tuple([AbiValue.Address(addr), AbiValue.Uint64(20)]),
+        ]),
+        AbiValue.Array([
+            AbiValue.String("alpha"),
+            AbiValue.String(""),
+            AbiValue.String("beta-gamma"),
+        ]),
+        AbiValue.Array([
+            AbiValue.Array([AbiValue.Uint64(1), AbiValue.Uint64(2)]),
+            AbiValue.Array(Vec.new<AbiValue>()),
+            AbiValue.Array([AbiValue.Uint64(3)]),
+        ]),
+        AbiValue.Array(Vec.new<AbiValue>()),
+    ]
+    let enc_complex: Vec<u8> = encode_params(complex_types, complex_vals)?
+    assert decode_params(complex_types, enc_complex)? == complex_vals
+}
+
+// =============================================================================
+// 4. ABI Strict Security Rejections: Dirty Padding, UTF-8, Offset Bombs, Limits
+// =============================================================================
+
+test "abi rejects misaligned data, dirty padding, invalid bool, and invalid utf8" {
+    assert (try decode_params([AbiType.Uint64], hex_bytes("00"))) == .Err(Error.MisalignedLength)
+    assert (try decode_params([AbiType.Uint64], Vec.with_capacity<u8>(0))) == .Err(Error.UnexpectedEof)
+
+    // Dirty padding on Bool (byte 0, byte 30) and invalid bool value (2, 255)
+    let bad_bool0: Vec<u8> = encode_params([AbiType.Bool], [AbiValue.Bool(true)])?
+    bad_bool0[0] = 1u8
+    assert (try decode_params([AbiType.Bool], bad_bool0)) == .Err(Error.DirtyPadding)
+
+    let bad_bool30: Vec<u8> = encode_params([AbiType.Bool], [AbiValue.Bool(false)])?
+    bad_bool30[30] = 1u8
+    assert (try decode_params([AbiType.Bool], bad_bool30)) == .Err(Error.DirtyPadding)
+
+    let bad_bool_val: Vec<u8> = encode_params([AbiType.Bool], [AbiValue.Bool(true)])?
+    bad_bool_val[31] = 2u8
+    assert (try decode_params([AbiType.Bool], bad_bool_val)) == .Err(Error.InvalidBool)
+
+    // Dirty padding on Address (byte 0 and byte 11)
+    let addr: [u8; 20] = addr_from_hex("d8da6bf26964af9d7eed9e03e53415d37aa96045")
+    let bad_addr0: Vec<u8> = encode_params([AbiType.Address], [AbiValue.Address(addr)])?
+    bad_addr0[0] = 0x80u8
+    assert (try decode_params([AbiType.Address], bad_addr0)) == .Err(Error.DirtyPadding)
+
+    let bad_addr11: Vec<u8> = encode_params([AbiType.Address], [AbiValue.Address(addr)])?
+    bad_addr11[11] = 1u8
+    assert (try decode_params([AbiType.Address], bad_addr11)) == .Err(Error.DirtyPadding)
+
+    // Dirty padding on Uint64 (byte 0 and byte 23)
+    let bad_u64: Vec<u8> = encode_params([AbiType.Uint64], [AbiValue.Uint64(7)])?
+    bad_u64[23] = 1u8
+    assert (try decode_params([AbiType.Uint64], bad_u64)) == .Err(Error.DirtyPadding)
+
+    // Dirty trailing padding on Bytes and String
+    let bad_bpad: Vec<u8> = encode_params([AbiType.Bytes], [AbiValue.Bytes(hex_bytes("ab"))])?
+    bad_bpad[95] = 0x01u8
+    assert (try decode_params([AbiType.Bytes], bad_bpad)) == .Err(Error.DirtyPadding)
+
+    let bad_spad: Vec<u8> = encode_params([AbiType.String], [AbiValue.String("hi")])?
+    bad_spad[66] = 0xFFu8
+    assert (try decode_params([AbiType.String], bad_spad)) == .Err(Error.DirtyPadding)
+
+    // Invalid UTF-8 inside String
+    let bad_utf8: Vec<u8> = encode_params([AbiType.Bytes], [AbiValue.Bytes(hex_bytes("fffe"))])?
+    assert (try decode_params([AbiType.String], bad_utf8)) == .Err(Error.InvalidUtf8)
+
+    // Trailing bytes on static params and empty params
+    let trailing: std.bytes.Bytes = std.bytes.Bytes.new()
+    trailing.push_bytes(encode_params([AbiType.Uint64], [AbiValue.Uint64(1)])?)
+    for _ in 0..32 { trailing.push_byte(0u8) }
+    assert (try decode_params([AbiType.Uint64], trailing)) == .Err(Error.TrailingBytes)
+    assert (try decode_params(Vec.new<AbiType>(), trailing)) == .Err(Error.TrailingBytes)
+}
+
+test "abi rejects overlapping/aliased/oob/unaligned offset bombs and gaps" {
+    let pair_types: Vec<AbiType> = [AbiType.Bytes, AbiType.Bytes]
+    let valid_pair: Vec<u8> = encode_params(
+        pair_types,
+        [AbiValue.Bytes(hex_bytes("aa")), AbiValue.Bytes(hex_bytes("bb"))],
+    )?
+    // Layout: [0..32]=off0(64), [32..64]=off1(128), [64..128]=tail0, [128..192]=tail1
+
+    // 1. Overlapping / aliased offset bomb: off0 = 64, off1 = 64
+    let alias_bomb: Vec<u8> = valid_pair.clone()
+    alias_bomb[63] = 64u8
+    assert (try decode_params(pair_types, alias_bomb)) == .Err(Error.OverlappingOffset)
+
+    // 2. Reversed / non-monotonic offsets: off0 = 128, off1 = 64
+    let rev_bomb: Vec<u8> = valid_pair.clone()
+    rev_bomb[31] = 128u8
+    rev_bomb[63] = 64u8
+    assert (try decode_params(pair_types, rev_bomb)) == .Err(Error.OverlappingOffset)
+
+    // 3. Unaligned offset: off0 = 65 AND off1 = 129 (when off0 == head_total is valid)
+    let unaligned: Vec<u8> = valid_pair.clone()
+    unaligned[31] = 65u8
+    assert (try decode_params(pair_types, unaligned)) == .Err(Error.InvalidOffset)
+
+    let unaligned2: Vec<u8> = valid_pair.clone()
+    unaligned2[63] = 129u8
+    assert (try decode_params(pair_types, unaligned2)) == .Err(Error.InvalidOffset)
+
+    // 4. Offset pointing into head: off0 = 32 (< head_total 64)
+    let into_head: Vec<u8> = valid_pair.clone()
+    into_head[31] = 32u8
+    assert (try decode_params(pair_types, into_head)) == .Err(Error.InvalidOffset)
+
+    // 5. Gap after head: off0 = 96 (> head_total 64)
+    let gap_head: Vec<u8> = valid_pair.clone()
+    gap_head[31] = 96u8
+    assert (try decode_params(pair_types, gap_head)) == .Err(Error.InvalidOffset)
+
+    // 6. Offset == block.len() and offset > block.len() and dirty high bytes in offset
+    let oob_eq: Vec<u8> = valid_pair.clone()
+    oob_eq[63] = 192u8
+    assert (try decode_params(pair_types, oob_eq)) == .Err(Error.OffsetOutOfBounds)
+
+    let oob_hi: Vec<u8> = valid_pair.clone()
+    oob_hi[0] = 1u8
+    assert (try decode_params(pair_types, oob_hi)) == .Err(Error.OffsetOutOfBounds)
+
+    // 7. Tail 0 length overflowing into tail 1 (LengthOutOfBounds on [64..128])
+    let len_spill: Vec<u8> = valid_pair.clone()
+    len_spill[95] = 33u8
+    assert (try decode_params(pair_types, len_spill)) == .Err(Error.LengthOutOfBounds)
+
+    // 8. Smuggled gap word between tail 0 and tail 1 (off1 shifted +32 while tail0 stays 1 byte)
+    let smuggle: std.bytes.Bytes = std.bytes.Bytes.new()
+    smuggle.push_bytes(valid_pair[0..128])
+    for _ in 0..32 { smuggle.push_byte(0u8) }
+    smuggle.push_bytes(valid_pair[128..192])
+    let smuggle_vec: Vec<u8> = smuggle.into_vec()
+    smuggle_vec[63] = 160u8
+    assert (try decode_params(pair_types, smuggle_vec)) == .Err(Error.TrailingBytes)
+
+    // 9. Dynamic array offset bomb (string[] with aliased element offsets + gap + truncated head)
+    let arr_types: Vec<AbiType> = [AbiType.Array(AbiType.String)]
+    let valid_arr: Vec<u8> = encode_params(
+        arr_types,
+        [AbiValue.Array([AbiValue.String("a"), AbiValue.String("b")])],
+    )?
+    // Layout: [0..32]=32, [32..64]=count(2), [64..96]=elem_off0(64), [96..128]=elem_off1(128), ...
+    let arr_alias: Vec<u8> = valid_arr.clone()
+    arr_alias[127] = 64u8
+    assert (try decode_params(arr_types, arr_alias)) == .Err(Error.OverlappingOffset)
+
+    let arr_gap: Vec<u8> = valid_arr.clone()
+    arr_gap[95] = 96u8
+    assert (try decode_params(arr_types, arr_gap)) == .Err(Error.InvalidOffset)
+
+    let arr_trunc: Vec<u8> = encode_params(arr_types, [AbiValue.Array(Vec.new<AbiValue>())])?
+    arr_trunc[63] = 2u8
+    assert (try decode_params(arr_types, arr_trunc)) == .Err(Error.UnexpectedEof)
+
+    // Dynamic array where head_total == elem_block.len() (1 element, 32-byte head, 0 tail bytes)
+    let arr_eq_head: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..31 { arr_eq_head.push_byte(0u8) }
+    arr_eq_head.push_byte(32u8)
+    for _ in 0..31 { arr_eq_head.push_byte(0u8) }
+    arr_eq_head.push_byte(1u8)
+    for _ in 0..31 { arr_eq_head.push_byte(0u8) }
+    arr_eq_head.push_byte(32u8)
+    assert (try decode_params(arr_types, arr_eq_head)) == .Err(Error.UnexpectedEof)
+
+    // Empty array with trailing garbage word
+    let empty_arr_trail: std.bytes.Bytes = std.bytes.Bytes.new()
+    empty_arr_trail.push_bytes(encode_params([AbiType.Array(AbiType.Uint64)], [AbiValue.Array(Vec.new<AbiValue>())])?)
+    for _ in 0..32 { empty_arr_trail.push_byte(0u8) }
+    assert (try decode_params([AbiType.Array(AbiType.Uint64)], empty_arr_trail)) == .Err(Error.TrailingBytes)
+
+    // Static array truncated and trailing
+    let sarr: Vec<u8> = encode_params(
+        [AbiType.Array(AbiType.Uint64)],
+        [AbiValue.Array([AbiValue.Uint64(1), AbiValue.Uint64(2)])],
+    )?
+    let sarr_short: Vec<u8> = sarr.clone()
+    sarr_short[63] = 3u8
+    assert (try decode_params([AbiType.Array(AbiType.Uint64)], sarr_short)) == .Err(Error.UnexpectedEof)
+
+    let sarr_trail: Vec<u8> = sarr.clone()
+    sarr_trail[63] = 1u8
+    assert (try decode_params([AbiType.Array(AbiType.Uint64)], sarr_trail)) == .Err(Error.TrailingBytes)
+}
+
+test "abi enforces type mismatches, depth (16), element (4096), and byte (1 MiB) limits" {
+    // Type/value mismatches
+    assert (try encode_params([AbiType.Uint64], Vec.new<AbiValue>())) == .Err(Error.TypeValueMismatch)
+    assert (try encode_params([AbiType.Uint64], [AbiValue.Bool(true)])) == .Err(Error.TypeValueMismatch)
+    assert (try encode_params([AbiType.Bytes], [AbiValue.String("x")])) == .Err(Error.TypeValueMismatch)
+    assert (try encode_params([AbiType.Tuple([AbiType.Uint64])], [AbiValue.Tuple(Vec.new<AbiValue>())])) == .Err(Error.TypeValueMismatch)
+
+    // Depth limit: 16 nested arrays succeeds, 17 fails on encode & decode
+    let ty16: AbiType = AbiType.Uint64
+    let val16: AbiValue = AbiValue.Uint64(7)
+    for _ in 0..MAX_ABI_DEPTH {
+        ty16 = AbiType.Array(move ty16)
+        val16 = AbiValue.Array([move val16])
+    }
+    let enc16: Vec<u8> = encode_params([ty16.clone()], [val16.clone()])?
+    assert decode_params([ty16.clone()], enc16)? == [val16]
+
+    let ty17: AbiType = AbiType.Array(move ty16)
+    let val17: AbiValue = AbiValue.Array(Vec.new<AbiValue>())
+    assert (try encode_params([ty17.clone()], [move val17])) == .Err(Error.MaxDepthExceeded)
+    assert (try decode_params([move ty17], Vec.new<u8>())) == .Err(Error.MaxDepthExceeded)
+
+    // Depth limit: 16 nested static Tuples, 16 nested dynamic Tuples, and Array of 15-deep static Tuple all succeed
+    let st_ty: AbiType = AbiType.Uint64
+    let st_val: AbiValue = AbiValue.Uint64(5)
+    for _ in 0..MAX_ABI_DEPTH {
+        st_ty = AbiType.Tuple([move st_ty])
+        st_val = AbiValue.Tuple([move st_val])
+    }
+    let st_enc: Vec<u8> = encode_params([st_ty.clone()], [st_val.clone()])?
+    assert decode_params([st_ty.clone()], st_enc)? == [st_val]
+    let st_ty17: AbiType = AbiType.Tuple([move st_ty])
+    assert (try decode_params([move st_ty17], Vec.new<u8>())) == .Err(Error.MaxDepthExceeded)
+
+    let dt_ty: AbiType = AbiType.Bytes
+    let dt_val: AbiValue = AbiValue.Bytes(hex_bytes("ab"))
+    for _ in 0..MAX_ABI_DEPTH {
+        dt_ty = AbiType.Tuple([move dt_ty])
+        dt_val = AbiValue.Tuple([move dt_val])
+    }
+    let dt_enc: Vec<u8> = encode_params([dt_ty.clone()], [dt_val.clone()])?
+    assert decode_params([dt_ty], dt_enc)? == [dt_val]
+
+    let ast_ty: AbiType = AbiType.Uint64
+    let ast_val: AbiValue = AbiValue.Uint64(9)
+    for _ in 0..(MAX_ABI_DEPTH - 1) {
+        ast_ty = AbiType.Tuple([move ast_ty])
+        ast_val = AbiValue.Tuple([move ast_val])
+    }
+    let arr_st_ty: AbiType = AbiType.Array(move ast_ty)
+    let arr_st_val: AbiValue = AbiValue.Array([move ast_val])
+    let arr_st_enc: Vec<u8> = encode_params([arr_st_ty.clone()], [arr_st_val.clone()])?
+    assert decode_params([arr_st_ty], arr_st_enc)? == [arr_st_val]
+
+    // Zero-sized static array element bomb & huge declared count anti-OOM guard
+    let zero_bomb: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..31 { zero_bomb.push_byte(0u8) }
+    zero_bomb.push_byte(32u8)
+    for _ in 0..24 { zero_bomb.push_byte(0u8) }
+    zero_bomb.push_u64_be(MAX_ABI_ELEMS + 1)
+    assert (try decode_params([AbiType.Array(AbiType.Tuple(Vec.new<AbiType>()))], zero_bomb)) == .Err(Error.MaxElementsExceeded)
+    // Declared count > MAX_ABI_ELEMS must reject with MaxElementsExceeded BEFORE checking/allocating elements
+    assert (try decode_params([AbiType.Array(AbiType.Uint64)], zero_bomb)) == .Err(Error.MaxElementsExceeded)
+
+    // Valid element count boundary: 4095 elements inside 1 array param = 4096 total elems succeeds; 4096 children = 4097 fails
+    let ok_arr_vals: Vec<AbiValue> = Vec.with_capacity<AbiValue>(4_095)
+    for _ in 0..4_095 { ok_arr_vals.push(AbiValue.Tuple(Vec.new<AbiValue>())) }
+    let zarr_ty: Vec<AbiType> = [AbiType.Array(AbiType.Tuple(Vec.new<AbiType>()))]
+    let ok_zarr_enc: Vec<u8> = encode_params(zarr_ty, [AbiValue.Array(move ok_arr_vals)])?
+    assert (try decode_params(zarr_ty, ok_zarr_enc)).is_ok()
+
+    let over_arr_vals: Vec<AbiValue> = Vec.with_capacity<AbiValue>(4_096)
+    for _ in 0..4_096 { over_arr_vals.push(AbiValue.Tuple(Vec.new<AbiValue>())) }
+    assert (try encode_params(zarr_ty, [AbiValue.Array(move over_arr_vals)])) == .Err(Error.MaxElementsExceeded)
+
+    let z_over: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..31 { z_over.push_byte(0u8) }
+    z_over.push_byte(32u8)
+    for _ in 0..24 { z_over.push_byte(0u8) }
+    z_over.push_u64_be(4_096)
+    assert (try decode_params(zarr_ty, z_over)) == .Err(Error.MaxElementsExceeded)
+
+    // Dynamic array element budget boundary (4096 children inside 1 array = 4097 -> MaxElementsExceeded)
+    let over_dyn_vals: Vec<AbiValue> = Vec.with_capacity<AbiValue>(4_096)
+    for _ in 0..4_096 { over_dyn_vals.push(AbiValue.Bytes(Vec.new<u8>())) }
+    assert (try encode_params([AbiType.Array(AbiType.Bytes)], [AbiValue.Array(move over_dyn_vals)])) == .Err(Error.MaxElementsExceeded)
+
+    // Byte size boundary: exact 1 MiB bytes param (offset 32 + len 32 + 1_048_512 = 1_048_576) succeeds; +1 fails
+    let max_b: Vec<u8> = Vec.with_capacity<u8>(1_048_512)
+    for _ in 0..1_048_512 { max_b.push(0x55u8) }
+    let enc_max_abi: Vec<u8> = encode_params([AbiType.Bytes], [AbiValue.Bytes(move max_b)])?
+    assert enc_max_abi.len() == MAX_ABI_BYTES
+    assert (try decode_params([AbiType.Bytes], enc_max_abi)).is_ok()
+
+    // encode_call rejects when 4-byte selector would push payload past MAX_ABI_BYTES
+    let max_b2: Vec<u8> = Vec.with_capacity<u8>(1_048_512)
+    for _ in 0..1_048_512 { max_b2.push(0x55u8) }
+    assert (try encode_call("f(bytes)", [AbiType.Bytes], [AbiValue.Bytes(move max_b2)])) == .Err(Error.InputTooLarge)
+
+    let over_b: Vec<u8> = Vec.with_capacity<u8>(1_048_513)
+    for _ in 0..1_048_513 { over_b.push(0x55u8) }
+    assert (try encode_params([AbiType.Bytes], [AbiValue.Bytes(move over_b)])) == .Err(Error.InputTooLarge)
+
+    // Exact MAX_ABI_BYTES in decode_call is NOT InputTooLarge (selector matches -> misaligned params)
+    let exact_call: Vec<u8> = Vec.with_capacity<u8>(MAX_ABI_BYTES)
+    let fsel: [u8; 4] = function_selector("f(bytes)")
+    for i in 0..4 { exact_call.push(fsel[i]) }
+    for _ in 4..MAX_ABI_BYTES { exact_call.push(0u8) }
+    assert (try decode_call("f(bytes)", [AbiType.Bytes], exact_call)) == .Err(Error.MisalignedLength)
+
+    let over_dec: Vec<u8> = Vec.with_capacity<u8>(1_048_608)
+    for _ in 0..1_048_608 { over_dec.push(0u8) }
+    assert (try decode_params([AbiType.Bytes], over_dec)) == .Err(Error.InputTooLarge)
+    assert (try decode_call("f(bytes)", [AbiType.Bytes], over_dec)) == .Err(Error.InputTooLarge)
+}
+
+// =============================================================================
+// 5. Seeded Property Fuzz Test (RLP + ABI Canonical Bijection & Crash-Freedom)
+// =============================================================================
+
+priv fn gen_rlp_item(mut t: std.Tape, depth: u64) -> RlpItem {
+    if depth >= 4 || t.pick(3) != 0 {
+        let len: u64 = t.pick(70)
+        let bs: Vec<u8> = Vec.with_capacity<u8>(len)
+        for _ in 0..len {
+            bs.push(t.pick(256).to_u8())
+        }
+        RlpItem.Bytes(move bs)
+    } else {
+        let count: u64 = t.pick(5)
+        let elems: Vec<RlpItem> = Vec.with_capacity<RlpItem>(count)
+        for _ in 0..count {
+            elems.push(gen_rlp_item(mut t, depth + 1))
+        }
+        RlpItem.List(move elems)
+    }
+}
+
+test "seeded fuzz: rlp and abi canonical bijection and hostile byte resilience" (seed: u64, mut t: std.Tape) {
+    let abi_schema: Vec<AbiType> = [
+        AbiType.Address,
+        AbiType.Uint64,
+        AbiType.Bool,
+        AbiType.Bytes,
+        AbiType.String,
+        AbiType.Array(AbiType.Uint64),
+        AbiType.Tuple([AbiType.Uint64, AbiType.Bytes]),
+    ]
+
+    for _ in 0..24 {
+        // 1. Random RLP tree roundtrip & canonical re-encode parity
+        let item: RlpItem = gen_rlp_item(mut t, 0)
+        let enc: Vec<u8> = encode_rlp(item)?
+        let dec: RlpItem = decode_rlp(enc)?
+        assert dec == item
+        assert encode_rlp(dec)? == enc
+
+        // 2. Random minimal u64 roundtrip
+        let n: u64 = t.pick_any()
+        let nb: Vec<u8> = encode_u64_minimal(n)
+        assert decode_u64_minimal(nb)? == n
+
+        // 3. Hostile arbitrary bytes -> decode_rlp never traps; if accepted, MUST be canonical
+        let rlen: u64 = t.pick(64)
+        let raw: Vec<u8> = Vec.with_capacity<u8>(rlen)
+        for _ in 0..rlen {
+            raw.push(t.pick(256).to_u8())
+        }
+        let dec_raw: Result<RlpItem, Error> = try decode_rlp(raw)
+        if dec_raw is .Ok(parsed) {
+            assert encode_rlp(parsed)? == raw
+        }
+
+        // 4. Random ABI v2 structured payload roundtrip
+        let addr: [u8; 20] = [0u8; 20]
+        for i in 0..20 { addr[i] = t.pick(256).to_u8() }
+        let u64_val: u64 = t.pick_any()
+        let b_val: bool = t.pick(2) == 1
+        let blen: u64 = t.pick(68)
+        let bvec: Vec<u8> = Vec.with_capacity<u8>(blen)
+        for _ in 0..blen { bvec.push(t.pick(256).to_u8()) }
+        let slen: u64 = t.pick(40)
+        let sbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(slen)
+        for _ in 0..slen { sbuf.push_byte(0x20u8 + t.pick(95).to_u8()) }
+        let sval: str = sbuf.to_str() ?? ""
+        let alen: u64 = t.pick(6)
+        let arr: Vec<AbiValue> = Vec.with_capacity<AbiValue>(alen)
+        for _ in 0..alen { arr.push(AbiValue.Uint64(t.pick_any())) }
+        let tlen: u64 = t.pick(36)
+        let tbytes: Vec<u8> = Vec.with_capacity<u8>(tlen)
+        for _ in 0..tlen { tbytes.push(t.pick(256).to_u8()) }
+
+        let vals: Vec<AbiValue> = [
+            AbiValue.Address(addr),
+            AbiValue.Uint64(u64_val),
+            AbiValue.Bool(b_val),
+            AbiValue.Bytes(move bvec),
+            AbiValue.String(move sval),
+            AbiValue.Array(move arr),
+            AbiValue.Tuple([AbiValue.Uint64(t.pick_any()), AbiValue.Bytes(move tbytes)]),
+        ]
+        let abi_enc: Vec<u8> = encode_params(abi_schema, vals)?
+        let abi_dec: Vec<AbiValue> = decode_params(abi_schema, abi_enc)?
+        assert abi_dec == vals
+        assert encode_params(abi_schema, abi_dec)? == abi_enc
+
+        // 5. Hostile aligned/misaligned bytes -> decode_params never traps; if accepted, MUST be canonical
+        let h_words: u64 = t.pick(6)
+        let h_extra: u64 = if t.pick(4) == 0 { t.pick(32) } else { 0 }
+        let h_len: u64 = h_words * 32 + h_extra
+        let h_raw: Vec<u8> = Vec.with_capacity<u8>(h_len)
+        for _ in 0..h_len { h_raw.push(t.pick(256).to_u8()) }
+        let simple_schema: Vec<AbiType> = [AbiType.Bool, AbiType.Bytes]
+        let h_res: Result<Vec<AbiValue>, Error> = try decode_params(simple_schema, h_raw)
+        if h_res is .Ok(h_vals) {
+            assert encode_params(simple_schema, h_vals)? == h_raw
+        }
+    }
+    assert seed <= std.u64.MAX
+}

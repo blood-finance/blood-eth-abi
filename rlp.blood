@@ -1,0 +1,257 @@
+namespace blood_eth_abi
+
+/// Maximum allowed nesting depth for RLP lists.
+pub const MAX_RLP_DEPTH: u64 = 32
+/// Maximum allowed byte length for an RLP payload (1 MiB).
+pub const MAX_RLP_BYTES: u64 = 1_048_576
+/// Maximum allowed total items (byte strings + lists) per RLP payload.
+pub const MAX_RLP_ITEMS: u64 = 16_384
+
+/// Errors returned by strict canonical RLP and Solidity ABI v2 codecs.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    EmptyInput,
+    UnexpectedEof,
+    TrailingBytes,
+    InputTooLarge,
+    MaxDepthExceeded,
+    MaxItemsExceeded,
+    NonCanonicalSingleByte,
+    NonCanonicalLength,
+    NonCanonicalInt,
+    IntegerOverflow,
+    MisalignedLength,
+    SelectorMismatch,
+    TypeValueMismatch,
+    DirtyPadding,
+    InvalidBool,
+    InvalidUtf8,
+    InvalidOffset,
+    OverlappingOffset,
+    OffsetOutOfBounds,
+    LengthOutOfBounds,
+    MaxElementsExceeded,
+}
+
+/// Recursive Ethereum Recursive Length Prefix (RLP) value.
+@derive(Eq, Show)
+pub enum RlpItem {
+    Bytes(Vec<u8>),
+    List(Vec<RlpItem>),
+}
+
+/// Encodes a `u64` in minimal big-endian bytes with no leading zeros (`0` -> empty `[]`).
+pub fn encode_u64_minimal(value: u64) -> Vec<u8> {
+    let tmp: [u8; 8] = [0u8; 8]
+    let v: u64 = value
+    let idx: u64 = 8
+    while v > 0 {
+        idx -= 1
+        tmp[idx] = (v & 0xFFu64).to_u8()
+        v = v >> 8
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(8 - idx)
+    for i in idx..8 {
+        out.push(tmp[i])
+    }
+    out
+}
+
+/// Decodes a canonical minimal big-endian `u64` byte slice (empty -> `0`; rejects leading zero
+/// bytes and lengths > 8).
+pub fn decode_u64_minimal(bytes: [u8]) -> u64 fails { Error } {
+    let n: u64 = bytes.len()
+    if n == 0 {
+        return 0
+    }
+    if n > 8 {
+        fail Error.IntegerOverflow
+    }
+    if bytes[0] == 0u8 {
+        fail Error.NonCanonicalInt
+    }
+    let acc: u64 = 0
+    for i in 0..n {
+        acc = (acc << 8) | bytes[i].to_u64()
+    }
+    acc
+}
+
+priv fn ensure_rlp_space(current: u64, add: u64) fails { Error } {
+    if add > MAX_RLP_BYTES - current {
+        fail Error.InputTooLarge
+    }
+}
+
+priv fn push_rlp_framed(
+    mut out: std.bytes.Bytes,
+    payload: [u8],
+    short_base: u8,
+) fails { Error } {
+    let len: u64 = payload.len()
+    if len < 56 {
+        ensure_rlp_space(out.len(), 1 + len)?
+        out.push_byte(short_base + len.to_u8())
+    } else {
+        let len_bytes: Vec<u8> = encode_u64_minimal(len)
+        ensure_rlp_space(out.len(), 1 + len_bytes.len())?
+        ensure_rlp_space(out.len() + 1 + len_bytes.len(), len)?
+        out.push_byte((short_base + 55u8) + len_bytes.len().to_u8())
+        out.push_bytes(len_bytes)
+    }
+    out.push_bytes(payload)
+}
+
+priv fn encode_rlp_into(
+    item: RlpItem,
+    depth: u64,
+    mut items: u64,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    items += 1
+    if items > MAX_RLP_ITEMS {
+        fail Error.MaxItemsExceeded
+    }
+    match item {
+        .Bytes(bs) => {
+            if bs.len() == 1 && bs[0] < 0x80u8 {
+                ensure_rlp_space(out.len(), 1)?
+                out.push_byte(bs[0])
+            } else {
+                push_rlp_framed(mut out, bs, 0x80u8)?
+            }
+        }
+        .List(elems) => {
+            if depth >= MAX_RLP_DEPTH {
+                fail Error.MaxDepthExceeded
+            }
+            let payload: std.bytes.Bytes = std.bytes.Bytes.new()
+            for elem in elems {
+                encode_rlp_into(elem, depth + 1, mut items, mut payload)?
+            }
+            push_rlp_framed(mut out, payload, 0xc0u8)?
+        }
+    }
+}
+
+/// Encodes an `RlpItem` into canonical Ethereum RLP bytes.
+pub fn encode_rlp(item: RlpItem) -> Vec<u8> fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let items: u64 = 0
+    encode_rlp_into(item, 0, mut items, mut out)?
+    out.into_vec()
+}
+
+priv fn read_rlp_long_len(data: [u8], mut pos: u64, end: u64, len_of_len: u64) -> u64 fails { Error } {
+    if len_of_len > end - pos {
+        fail Error.UnexpectedEof
+    }
+    if data[pos] == 0u8 {
+        fail Error.NonCanonicalLength
+    }
+    let len: u64 = 0
+    for _ in 0..len_of_len {
+        len = (len << 8) | data[pos].to_u64()
+        pos += 1
+    }
+    if len < 56 {
+        fail Error.NonCanonicalLength
+    }
+    len
+}
+
+priv fn copy_slice_to_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    out.push_bytes(src)
+    out
+}
+
+priv fn decode_rlp_list(
+    data: [u8],
+    mut pos: u64,
+    end: u64,
+    payload_len: u64,
+    depth: u64,
+    mut items: u64,
+) -> RlpItem fails { Error } {
+    if payload_len > end - pos {
+        fail Error.UnexpectedEof
+    }
+    let list_end: u64 = pos + payload_len
+    let elems: Vec<RlpItem> = Vec.new<RlpItem>()
+    while pos < list_end {
+        elems.push(decode_rlp_item(data, mut pos, list_end, depth + 1, mut items)?)
+    }
+    RlpItem.List(move elems)
+}
+
+priv fn decode_rlp_item(
+    data: [u8],
+    mut pos: u64,
+    end: u64,
+    depth: u64,
+    mut items: u64,
+) -> RlpItem fails { Error } {
+    items += 1
+    if items > MAX_RLP_ITEMS {
+        fail Error.MaxItemsExceeded
+    }
+    let prefix: u8 = data[pos]
+    pos += 1
+    if prefix < 0x80u8 {
+        let out: Vec<u8> = Vec.with_capacity<u8>(1)
+        out.push(prefix)
+        return RlpItem.Bytes(move out)
+    }
+    if prefix <= 0xb7u8 {
+        let len: u64 = (prefix - 0x80u8).to_u64()
+        if len > end - pos {
+            fail Error.UnexpectedEof
+        }
+        if len == 1 && data[pos] < 0x80u8 {
+            fail Error.NonCanonicalSingleByte
+        }
+        let out: Vec<u8> = copy_slice_to_vec(data[pos .. pos + len])
+        pos += len
+        return RlpItem.Bytes(move out)
+    }
+    if prefix <= 0xbfu8 {
+        let len_of_len: u64 = (prefix - 0xb7u8).to_u64()
+        let len: u64 = read_rlp_long_len(data, mut pos, end, len_of_len)?
+        if len > end - pos {
+            fail Error.UnexpectedEof
+        }
+        let out: Vec<u8> = copy_slice_to_vec(data[pos .. pos + len])
+        pos += len
+        return RlpItem.Bytes(move out)
+    }
+    if depth >= MAX_RLP_DEPTH {
+        fail Error.MaxDepthExceeded
+    }
+    if prefix <= 0xf7u8 {
+        let payload_len: u64 = (prefix - 0xc0u8).to_u64()
+        return decode_rlp_list(data, mut pos, end, payload_len, depth, mut items)?
+    }
+    let len_of_len: u64 = (prefix - 0xf7u8).to_u64()
+    let payload_len: u64 = read_rlp_long_len(data, mut pos, end, len_of_len)?
+    decode_rlp_list(data, mut pos, end, payload_len, depth, mut items)?
+}
+
+/// Decodes a canonical Ethereum RLP byte slice, enforcing canonical prefixes, depth/size/item
+/// budgets, and rejecting trailing bytes.
+pub fn decode_rlp(data: [u8]) -> RlpItem fails { Error } {
+    let n: u64 = data.len()
+    if n == 0 {
+        fail Error.EmptyInput
+    }
+    if n > MAX_RLP_BYTES {
+        fail Error.InputTooLarge
+    }
+    let pos: u64 = 0
+    let items: u64 = 0
+    let item: RlpItem = decode_rlp_item(data, mut pos, n, 0, mut items)?
+    if pos != n {
+        fail Error.TrailingBytes
+    }
+    item
+}

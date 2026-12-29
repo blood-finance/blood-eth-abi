@@ -1,0 +1,507 @@
+namespace blood_eth_abi
+
+/// Maximum allowed byte length for an ABI-encoded payload (1 MiB).
+pub const MAX_ABI_BYTES: u64 = 1_048_576
+/// Maximum allowed nesting depth for ABI arrays and tuples.
+pub const MAX_ABI_DEPTH: u64 = 16
+/// Maximum allowed total decoded/encoded elements across an ABI payload.
+pub const MAX_ABI_ELEMS: u64 = 4_096
+
+/// Solidity ABI v2 type descriptor.
+@derive(Eq, Show)
+pub enum AbiType {
+    Uint256,
+    Uint64,
+    Bool,
+    Address,
+    Bytes32,
+    Bytes,
+    String,
+    Array(AbiType),
+    Tuple(Vec<AbiType>),
+}
+
+/// Solidity ABI v2 value corresponding to `AbiType`.
+@derive(Eq, Show)
+pub enum AbiValue {
+    Uint256([u8; 32]),
+    Uint64(u64),
+    Bool(bool),
+    Address([u8; 20]),
+    Bytes32([u8; 32]),
+    Bytes(Vec<u8>),
+    String(str),
+    Array(Vec<AbiValue>),
+    Tuple(Vec<AbiValue>),
+}
+
+/// Computes the 4-byte Ethereum ABI function selector `keccak256(sig)[0..4]`.
+pub fn function_selector(sig: str) -> [u8; 4] {
+    let hash: [u8; 32] = std.crypto.keccak256(sig)
+    [hash[0], hash[1], hash[2], hash[3]]
+}
+
+/// Constructs a 32-byte big-endian `uint256` word from a `u64`.
+pub fn uint256_from_u64(v: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..8 {
+        out[31 - i] = ((v >> (i * 8)) & 0xFFu64).to_u8()
+    }
+    out
+}
+
+priv fn ensure_abi_space(current: u64, add: u64) fails { Error } {
+    if add > MAX_ABI_BYTES - current {
+        fail Error.InputTooLarge
+    }
+}
+
+priv fn bump_abi_elems(mut elems: u64) fails { Error } {
+    elems += 1
+    if elems > MAX_ABI_ELEMS {
+        fail Error.MaxElementsExceeded
+    }
+}
+
+priv fn abi_type_info(ty: AbiType, depth: u64) -> (bool, u64) fails { Error } {
+    match ty {
+        .Uint256 | .Uint64 | .Bool | .Address | .Bytes32 => (false, 32),
+        .Bytes | .String => (true, 32),
+        .Array(elem) => {
+            if depth >= MAX_ABI_DEPTH {
+                fail Error.MaxDepthExceeded
+            }
+            let _ = abi_type_info(elem, depth + 1)?
+            (true, 32)
+        }
+        .Tuple(fields) => {
+            if depth >= MAX_ABI_DEPTH {
+                fail Error.MaxDepthExceeded
+            }
+            let is_dyn: bool = false
+            let head_total: u64 = 0
+            for f in fields {
+                let (f_dyn, f_head): (bool, u64) = abi_type_info(f, depth + 1)?
+                if f_dyn {
+                    is_dyn = true
+                }
+                ensure_abi_space(head_total, f_head)?
+                head_total += f_head
+            }
+            if is_dyn { (true, 32) } else { (false, head_total) }
+        }
+    }
+}
+
+priv fn push_zero_bytes(mut out: std.bytes.Bytes, count: u64) {
+    for _ in 0..count {
+        out.push_byte(0u8)
+    }
+}
+
+priv fn push_u64_word(mut out: std.bytes.Bytes, v: u64) {
+    push_zero_bytes(mut out, 24)
+    out.push_u64_be(v)
+}
+
+priv fn push_padded_bytes(mut out: std.bytes.Bytes, data: [u8]) fails { Error } {
+    let n: u64 = data.len()
+    let rem: u64 = n % 32
+    let pad: u64 = if rem == 0 { 0 } else { 32 - rem }
+    ensure_abi_space(out.len(), 32 + pad)?
+    ensure_abi_space(out.len() + 32 + pad, n)?
+    push_u64_word(mut out, n)
+    out.push_bytes(data)
+    push_zero_bytes(mut out, pad)
+}
+
+priv fn encode_static_value(
+    ty: AbiType,
+    val: AbiValue,
+    depth: u64,
+    mut elems: u64,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    match (ty, val) {
+        (.Uint256, .Uint256(w)) => {
+            out.push_bytes(w)
+        }
+        (.Bytes32, .Bytes32(w)) => {
+            out.push_bytes(w)
+        }
+        (.Uint64, .Uint64(v)) => {
+            push_u64_word(mut out, v)
+        }
+        (.Bool, .Bool(b)) => {
+            push_zero_bytes(mut out, 31)
+            out.push_byte(if b { 1u8 } else { 0u8 })
+        }
+        (.Address, .Address(addr)) => {
+            push_zero_bytes(mut out, 12)
+            out.push_bytes(addr)
+        }
+        (.Tuple(fields), .Tuple(vals)) => {
+            encode_tuple_block(fields, vals, depth + 1, mut elems, mut out)?
+        }
+        _ => fail Error.TypeValueMismatch,
+    }
+}
+
+priv fn encode_dynamic_tail(
+    ty: AbiType,
+    val: AbiValue,
+    depth: u64,
+    mut elems: u64,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    match (ty, val) {
+        (.Bytes, .Bytes(bs)) => {
+            push_padded_bytes(mut out, bs)?
+        }
+        (.String, .String(s)) => {
+            let sb: [u8] = s
+            push_padded_bytes(mut out, sb)?
+        }
+        (.Array(elem_ty), .Array(items)) => {
+            let count: u64 = items.len()
+            ensure_abi_space(out.len(), 32)?
+            push_u64_word(mut out, count)
+            let (elem_dyn, elem_size): (bool, u64) = abi_type_info(elem_ty, depth + 1)?
+            if !elem_dyn {
+                let needed: u64 = count.checked_mul(elem_size) catch { _ => fail Error.InputTooLarge }
+                ensure_abi_space(out.len(), needed)?
+                for item in items {
+                    bump_abi_elems(mut elems)?
+                    encode_static_value(elem_ty, item, depth + 1, mut elems, mut out)?
+                }
+            } else {
+                let head_total: u64 = count.checked_mul(32) catch { _ => fail Error.InputTooLarge }
+                ensure_abi_space(out.len(), head_total)?
+                let tail: std.bytes.Bytes = std.bytes.Bytes.new()
+                for item in items {
+                    bump_abi_elems(mut elems)?
+                    let off: u64 = head_total + tail.len()
+                    push_u64_word(mut out, off)
+                    encode_dynamic_tail(elem_ty, item, depth + 1, mut elems, mut tail)?
+                    ensure_abi_space(out.len(), tail.len())?
+                }
+                out.push_bytes(tail)
+            }
+        }
+        (.Tuple(fields), .Tuple(vals)) => {
+            encode_tuple_block(fields, vals, depth + 1, mut elems, mut out)?
+        }
+        _ => fail Error.TypeValueMismatch,
+    }
+}
+
+priv fn encode_tuple_block(
+    types: [AbiType],
+    values: [AbiValue],
+    depth: u64,
+    mut elems: u64,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    if types.len() != values.len() {
+        fail Error.TypeValueMismatch
+    }
+    let field_dyn: Vec<bool> = Vec.with_capacity<bool>(types.len())
+    let head_total: u64 = 0
+    for ty in types {
+        let (is_dyn, h_size): (bool, u64) = abi_type_info(ty, depth)?
+        field_dyn.push(is_dyn)
+        ensure_abi_space(out.len() + head_total, h_size)?
+        head_total += h_size
+    }
+    let tail: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..types.len() {
+        bump_abi_elems(mut elems)?
+        if field_dyn[i] {
+            let off: u64 = head_total + tail.len()
+            push_u64_word(mut out, off)
+            encode_dynamic_tail(types[i], values[i], depth, mut elems, mut tail)?
+            ensure_abi_space(out.len(), tail.len())?
+        } else {
+            encode_static_value(types[i], values[i], depth, mut elems, mut out)?
+        }
+    }
+    out.push_bytes(tail)
+}
+
+/// Encodes Solidity ABI v2 parameters (without a 4-byte function selector).
+pub fn encode_params(types: [AbiType], values: [AbiValue]) -> Vec<u8> fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let elems: u64 = 0
+    encode_tuple_block(types, values, 0, mut elems, mut out)?
+    out.into_vec()
+}
+
+/// Encodes Solidity ABI v2 calldata: 4-byte `function_selector(sig)` followed by encoded params.
+pub fn encode_call(sig: str, types: [AbiType], values: [AbiValue]) -> Vec<u8> fails { Error } {
+    let sel: [u8; 4] = function_selector(sig)
+    let params: Vec<u8> = encode_params(types, values)?
+    ensure_abi_space(4, params.len())?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4 + params.len())
+    out.push_bytes(sel)
+    out.push_bytes(params)
+    out.into_vec()
+}
+
+priv fn check_zero_prefix(data: [u8], end: u64, err: Error) fails { Error } {
+    for i in 0..end {
+        if data[i] != 0u8 {
+            fail err
+        }
+    }
+}
+
+priv fn read_abi_u64_word(word: [u8], err: Error) -> u64 fails { Error } {
+    check_zero_prefix(word, 24, err)?
+    let acc: u64 = 0
+    for i in 24..32 {
+        acc = (acc << 8) | word[i].to_u64()
+    }
+    acc
+}
+
+priv fn copy_word_32(word: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        out[i] = word[i]
+    }
+    out
+}
+
+priv fn decode_static_value(
+    ty: AbiType,
+    slice: [u8],
+    depth: u64,
+    mut elems: u64,
+) -> AbiValue fails { Error } {
+    match ty {
+        .Uint256 => AbiValue.Uint256(copy_word_32(slice)),
+        .Bytes32 => AbiValue.Bytes32(copy_word_32(slice)),
+        .Uint64 => {
+            let v: u64 = read_abi_u64_word(slice, Error.DirtyPadding)?
+            AbiValue.Uint64(v)
+        }
+        .Bool => {
+            check_zero_prefix(slice, 31, Error.DirtyPadding)?
+            let b: u8 = slice[31]
+            if b == 0u8 {
+                AbiValue.Bool(false)
+            } else if b == 1u8 {
+                AbiValue.Bool(true)
+            } else {
+                fail Error.InvalidBool
+            }
+        }
+        .Address => {
+            check_zero_prefix(slice, 12, Error.DirtyPadding)?
+            let addr: [u8; 20] = [0u8; 20]
+            for i in 0..20 {
+                addr[i] = slice[12 + i]
+            }
+            AbiValue.Address(addr)
+        }
+        .Tuple(fields) => {
+            let decoded: Vec<AbiValue> = decode_tuple_block(fields, slice, depth + 1, mut elems)?
+            AbiValue.Tuple(move decoded)
+        }
+        _ => fail Error.TypeValueMismatch,
+    }
+}
+
+priv fn decode_padded_bytes_slice(tail: [u8]) -> [u8] fails { Error } {
+    let len: u64 = read_abi_u64_word(tail[0..32], Error.LengthOutOfBounds)?
+    if len > tail.len() - 32 {
+        fail Error.LengthOutOfBounds
+    }
+    let rem: u64 = len % 32
+    let pad: u64 = if rem == 0 { 0 } else { 32 - rem }
+    if 32 + len + pad != tail.len() {
+        fail Error.TrailingBytes
+    }
+    for k in (32 + len)..(32 + len + pad) {
+        if tail[k] != 0u8 {
+            fail Error.DirtyPadding
+        }
+    }
+    tail[32 .. 32 + len]
+}
+
+priv fn validate_offset(off: u64, block_len: u64, prev: Vec<u64>) fails { Error } {
+    if off % 32 != 0 {
+        fail Error.InvalidOffset
+    }
+    if off >= block_len {
+        fail Error.OffsetOutOfBounds
+    }
+    if prev.len() > 0 && off <= prev[prev.len() - 1] {
+        fail Error.OverlappingOffset
+    }
+}
+
+priv fn decode_dynamic_tail(
+    ty: AbiType,
+    tail: [u8],
+    depth: u64,
+    mut elems: u64,
+) -> AbiValue fails { Error } {
+    match ty {
+        .Bytes => {
+            let raw: [u8] = decode_padded_bytes_slice(tail)?
+            let out: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+            out.push_bytes(raw)
+            AbiValue.Bytes(move out)
+        }
+        .String => {
+            let raw: [u8] = decode_padded_bytes_slice(tail)?
+            let s: str = std.bytes.to_str(raw) catch { _ => fail Error.InvalidUtf8 }
+            AbiValue.String(move s)
+        }
+        .Array(elem_ty) => {
+            let count: u64 = read_abi_u64_word(tail[0..32], Error.LengthOutOfBounds)?
+            if count > MAX_ABI_ELEMS - elems {
+                fail Error.MaxElementsExceeded
+            }
+            let elem_block: [u8] = tail[32..]
+            if count == 0 {
+                if elem_block.len() != 0 {
+                    fail Error.TrailingBytes
+                }
+                return AbiValue.Array(Vec.new<AbiValue>())
+            }
+            let (elem_dyn, elem_size): (bool, u64) = abi_type_info(elem_ty, depth + 1)?
+            let items: Vec<AbiValue> = Vec.with_capacity<AbiValue>(count)
+            if !elem_dyn {
+                let needed: u64 = count.checked_mul(elem_size) catch { _ => fail Error.LengthOutOfBounds }
+                if needed > elem_block.len() {
+                    fail Error.UnexpectedEof
+                }
+                if needed < elem_block.len() {
+                    fail Error.TrailingBytes
+                }
+                for i in 0..count {
+                    bump_abi_elems(mut elems)?
+                    let start: u64 = i * elem_size
+                    items.push(decode_static_value(elem_ty, elem_block[start .. start + elem_size], depth + 1, mut elems)?)
+                }
+            } else {
+                let head_total: u64 = count * 32
+                if head_total >= elem_block.len() {
+                    fail Error.UnexpectedEof
+                }
+                let offsets: Vec<u64> = Vec.with_capacity<u64>(count)
+                for i in 0..count {
+                    let word_start: u64 = i * 32
+                    let off: u64 = read_abi_u64_word(elem_block[word_start .. word_start + 32], Error.OffsetOutOfBounds)?
+                    validate_offset(off, elem_block.len(), offsets)?
+                    offsets.push(off)
+                }
+                if offsets[0] != head_total {
+                    fail Error.InvalidOffset
+                }
+                for i in 0..count {
+                    bump_abi_elems(mut elems)?
+                    let start_off: u64 = offsets[i]
+                    let end_off: u64 = if i + 1 < count { offsets[i + 1] } else { elem_block.len() }
+                    items.push(decode_dynamic_tail(elem_ty, elem_block[start_off .. end_off], depth + 1, mut elems)?)
+                }
+            }
+            AbiValue.Array(move items)
+        }
+        .Tuple(fields) => {
+            let decoded: Vec<AbiValue> = decode_tuple_block(fields, tail, depth + 1, mut elems)?
+            AbiValue.Tuple(move decoded)
+        }
+        _ => fail Error.TypeValueMismatch,
+    }
+}
+
+priv fn decode_tuple_block(
+    types: [AbiType],
+    block: [u8],
+    depth: u64,
+    mut elems: u64,
+) -> Vec<AbiValue> fails { Error } {
+    let field_dyn: Vec<bool> = Vec.with_capacity<bool>(types.len())
+    let field_head: Vec<u64> = Vec.with_capacity<u64>(types.len())
+    let head_total: u64 = 0
+    for ty in types {
+        let (is_dyn, h_size): (bool, u64) = abi_type_info(ty, depth)?
+        field_dyn.push(is_dyn)
+        field_head.push(h_size)
+        head_total = head_total.checked_add(h_size) catch { _ => fail Error.InputTooLarge }
+        if head_total > block.len() {
+            fail Error.UnexpectedEof
+        }
+    }
+    let dyn_offsets: Vec<u64> = Vec.new<u64>()
+    let hpos: u64 = 0
+    for i in 0..types.len() {
+        if field_dyn[i] {
+            let off: u64 = read_abi_u64_word(block[hpos .. hpos + 32], Error.OffsetOutOfBounds)?
+            validate_offset(off, block.len(), dyn_offsets)?
+            dyn_offsets.push(off)
+        }
+        hpos += field_head[i]
+    }
+    if dyn_offsets.len() == 0 {
+        if head_total != block.len() {
+            fail Error.TrailingBytes
+        }
+    } else if dyn_offsets[0] != head_total {
+        fail Error.InvalidOffset
+    }
+
+    let out: Vec<AbiValue> = Vec.with_capacity<AbiValue>(types.len())
+    let read_pos: u64 = 0
+    let dyn_idx: u64 = 0
+    for i in 0..types.len() {
+        bump_abi_elems(mut elems)?
+        if field_dyn[i] {
+            let start_off: u64 = dyn_offsets[dyn_idx]
+            let end_off: u64 = if dyn_idx + 1 < dyn_offsets.len() {
+                dyn_offsets[dyn_idx + 1]
+            } else {
+                block.len()
+            }
+            out.push(decode_dynamic_tail(types[i], block[start_off .. end_off], depth, mut elems)?)
+            dyn_idx += 1
+        } else {
+            out.push(decode_static_value(types[i], block[read_pos .. read_pos + field_head[i]], depth, mut elems)?)
+        }
+        read_pos += field_head[i]
+    }
+    out
+}
+
+/// Decodes strictly aligned, canonical, non-overlapping Solidity ABI v2 parameters.
+pub fn decode_params(types: [AbiType], data: [u8]) -> Vec<AbiValue> fails { Error } {
+    if data.len() > MAX_ABI_BYTES {
+        fail Error.InputTooLarge
+    }
+    if data.len() % 32 != 0 {
+        fail Error.MisalignedLength
+    }
+    let elems: u64 = 0
+    decode_tuple_block(types, data, 0, mut elems)?
+}
+
+/// Decodes Solidity ABI v2 calldata, verifying the 4-byte `function_selector(expected_sig)` first.
+pub fn decode_call(expected_sig: str, types: [AbiType], data: [u8]) -> Vec<AbiValue> fails { Error } {
+    if data.len() < 4 {
+        fail Error.UnexpectedEof
+    }
+    if data.len() > MAX_ABI_BYTES {
+        fail Error.InputTooLarge
+    }
+    let want: [u8; 4] = function_selector(expected_sig)
+    for i in 0..4 {
+        if data[i] != want[i] {
+            fail Error.SelectorMismatch
+        }
+    }
+    decode_params(types, data[4..])?
+}
