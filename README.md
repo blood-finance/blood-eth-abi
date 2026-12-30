@@ -1,10 +1,10 @@
 # `blood-eth-abi`
 
+**A pure, deterministic, zero-capability (`caps: []`) canonical Ethereum RLP and anti-malleability Solidity ABI v2 codec library written in [Blood](https://github.com/anomalyco/blood).**
+
 > **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and not intended for production signing, custody, or real-value on-chain settlement without an independent security audit.
 
-**`blood-eth-abi`** is a pure, deterministic, zero-capability (`caps: []`) canonical Ethereum RLP and Solidity ABI v2 codec library written in [Blood](https://github.com/anomalyco/blood).
-
-The package declares **`caps: []`** in `package.blood`, uses **zero production `needs { ... }` host services**, and performs **zero floating-point operations**.
+Declares **`caps: []`** in `package.blood`, uses **zero production `needs { ... }` host services**, and performs **zero floating-point operations**.
 
 ## Verification & Performance Scorecard
 
@@ -53,6 +53,8 @@ pub fn encode_erc20_transfer(
     )?
 }
 ```
+
+> Star `blood-eth-abi` to keep canonical RLP encoding and strict Solidity ABI v2 decoding handy.
 
 ## Verification & Benchmarks
 
