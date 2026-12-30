@@ -11,10 +11,10 @@ The package declares **`caps: []`** in `package.blood`, uses **zero production `
 | Axis | Verified Status (`Blood 0.0.26 #26b18274`, `macos-arm64`) |
 | :--- | :--- |
 | **Capability Isolation** | `caps: []` · zero production `needs {}` host services · zero floats |
-| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint · 11/11 VM & `-O3` native · `--guard=underflow` · `--asan` |
-| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (119 cases, 8 corpus, **1,073 edges** observed) |
+| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint · 12/12 VM & `-O3` native · `--guard=underflow` · `--asan` |
+| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (119 cases, 8 corpus, **1,075 edges** observed) |
 | **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **100.00%** (130/130 viable killed, **0 survived**, **0 unviable**, 0 timeouts) |
-| **Native `-O3` Speed** | `bench_decode_erc20_transfer`: **185.0 ns/iter** (p95 186.1 ns) · `bench_rlp_roundtrip_tx`: **247.3 ns/iter** (p95 249.2 ns) |
+| **Native `-O3` Speed** | `bench_decode_erc20_transfer`: **186.6 ns/iter** (p95 191.5 ns) · `bench_rlp_roundtrip_tx`: **248.6 ns/iter** (p95 252.2 ns) |
 
 ## Features (`v0.1.0`)
 
@@ -71,8 +71,8 @@ blood bench --samples 10 --min-ms 150
 
 | Benchmark | Sampled Median (`-O3`) | p95 | Peak RSS | Notes |
 | :--- | ---: | ---: | ---: | :--- |
-| `blood_eth_abi.bench_decode_erc20_transfer` | **185.0 ns/iter** | 186.1 ns/iter | 1.8 MiB | Keccak-256 selector check + strict 68-byte ERC-20 `transfer(address,uint256)` decode (~5.41M calls/sec) |
-| `blood_eth_abi.bench_rlp_roundtrip_tx` | **247.3 ns/iter** | 249.2 ns/iter | 1.8 MiB | Canonical RLP encode + decode roundtrip of 111-byte EIP-1559 unsigned transaction (~4.04M roundtrips/sec) |
+| `blood_eth_abi.bench_decode_erc20_transfer` | **186.6 ns/iter** | 191.5 ns/iter | 1.8 MiB | Keccak-256 selector check + strict 68-byte ERC-20 `transfer(address,uint256)` decode (~5.36M calls/sec) |
+| `blood_eth_abi.bench_rlp_roundtrip_tx` | **248.6 ns/iter** | 252.2 ns/iter | 1.8 MiB | Canonical RLP encode + decode roundtrip of 111-byte EIP-1559 unsigned transaction (~4.02M roundtrips/sec) |
 
 ## Contributing & Security
 

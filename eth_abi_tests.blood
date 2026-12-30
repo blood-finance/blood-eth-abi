@@ -716,6 +716,46 @@ test "abi enforces type mismatches, depth (16), element (4096), and byte (1 MiB)
     assert (try decode_call("f(bytes)", [AbiType.Bytes], over_dec)) == .Err(Error.InputTooLarge)
 }
 
+test "abi enforces combined head+tail MAX_ABI_BYTES limit on dynamic+static and nested encoders" {
+    // Regression: [Bytes, Bool] with 1_048_512-byte payload would emit 64 + 32 + 1_048_512 = 1_048_608 > MAX_ABI_BYTES
+    let over_dyn_static: Vec<u8> = Vec.with_capacity<u8>(1_048_512)
+    for _ in 0..1_048_512 { over_dyn_static.push(0u8) }
+    assert (try encode_params(
+        [AbiType.Bytes, AbiType.Bool],
+        [AbiValue.Bytes(move over_dyn_static), AbiValue.Bool(true)],
+    )) == .Err(Error.InputTooLarge)
+
+    // Exact MAX_ABI_BYTES boundary for [Bytes, Bool]: 64 head + 32 len + 1_048_480 data = 1_048_576 roundtrips cleanly
+    let exact_dyn_static: Vec<u8> = Vec.with_capacity<u8>(1_048_480)
+    for _ in 0..1_048_480 { exact_dyn_static.push(0x42u8) }
+    let exact_vals: Vec<AbiValue> = [AbiValue.Bytes(exact_dyn_static.clone()), AbiValue.Bool(true)]
+    let exact_enc: Vec<u8> = encode_params([AbiType.Bytes, AbiType.Bool], exact_vals.clone())?
+    assert exact_enc.len() == MAX_ABI_BYTES
+    assert decode_params([AbiType.Bytes, AbiType.Bool], exact_enc)? == exact_vals
+
+    // Nested dynamic tuple: inner [Bytes(1_048_480), Bool] is 1_048_576, plus outer 32-byte offset -> 1_048_608 fails
+    assert (try encode_params(
+        [AbiType.Tuple([AbiType.Bytes, AbiType.Bool])],
+        [AbiValue.Tuple(move exact_vals)],
+    )) == .Err(Error.InputTooLarge)
+
+    // Nested dynamic array: outer head (32) + count (32) + 2 offsets (64) + item0 (32 + 1_048_416) + item1 (32) = 1_048_608 fails
+    let arr_over: Vec<u8> = Vec.with_capacity<u8>(1_048_416)
+    for _ in 0..1_048_416 { arr_over.push(0u8) }
+    assert (try encode_params(
+        [AbiType.Array(AbiType.Bytes)],
+        [AbiValue.Array([AbiValue.Bytes(move arr_over), AbiValue.Bytes(Vec.new<u8>())])],
+    )) == .Err(Error.InputTooLarge)
+
+    // Exact MAX_ABI_BYTES boundary for nested dynamic array: 32 + 32 + 64 + (32 + 1_048_384) + 32 = 1_048_576 roundtrips cleanly
+    let arr_exact: Vec<u8> = Vec.with_capacity<u8>(1_048_384)
+    for _ in 0..1_048_384 { arr_exact.push(0x7Au8) }
+    let arr_vals: Vec<AbiValue> = [AbiValue.Array([AbiValue.Bytes(move arr_exact), AbiValue.Bytes(Vec.new<u8>())])]
+    let arr_enc: Vec<u8> = encode_params([AbiType.Array(AbiType.Bytes)], arr_vals.clone())?
+    assert arr_enc.len() == MAX_ABI_BYTES
+    assert decode_params([AbiType.Array(AbiType.Bytes)], arr_enc)? == arr_vals
+}
+
 // =============================================================================
 // 5. Seeded Property Fuzz Test (RLP + ABI Canonical Bijection & Crash-Freedom)
 // =============================================================================

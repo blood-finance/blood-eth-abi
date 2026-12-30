@@ -51,7 +51,8 @@ pub fn uint256_from_u64(v: u64) -> [u8; 32] {
 }
 
 priv fn ensure_abi_space(current: u64, add: u64) fails { Error } {
-    if add > MAX_ABI_BYTES - current {
+    let total: u64 = current.checked_add(add) catch { _ => fail Error.InputTooLarge }
+    if total > MAX_ABI_BYTES {
         fail Error.InputTooLarge
     }
 }
@@ -183,8 +184,8 @@ priv fn encode_dynamic_tail(
                     let off: u64 = head_total + tail.len()
                     push_u64_word(mut out, off)
                     encode_dynamic_tail(elem_ty, item, depth + 1, mut elems, mut tail)?
-                    ensure_abi_space(out.len(), tail.len())?
                 }
+                ensure_abi_space(out.len(), tail.len())?
                 out.push_bytes(tail)
             }
         }
@@ -220,11 +221,11 @@ priv fn encode_tuple_block(
             let off: u64 = head_total + tail.len()
             push_u64_word(mut out, off)
             encode_dynamic_tail(types[i], values[i], depth, mut elems, mut tail)?
-            ensure_abi_space(out.len(), tail.len())?
         } else {
             encode_static_value(types[i], values[i], depth, mut elems, mut out)?
         }
     }
+    ensure_abi_space(out.len(), tail.len())?
     out.push_bytes(tail)
 }
 
